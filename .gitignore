@@ -1,0 +1,12 @@
+.env
+.venv/
+data/
+data/docile/
+data/images/
+data/images_degraded/
+data/splits/
+outputs/
+*.zip
+__pycache__/
+.pytest_cache/
+.DS_Store
