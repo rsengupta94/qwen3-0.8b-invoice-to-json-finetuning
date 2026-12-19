@@ -13,11 +13,11 @@ Spec: `Implementation_plan.md` (v2.2)
 - [x] **Gate 0.2:** Verify `mlx_vlm.train --help`, `mlx_vlm.convert --help`, `mlx_vlm.generate --help`, native `qwen3_5` + MTP support, `AutoProcessor.from_pretrained("Qwen/Qwen3.5-0.8B")` (`Qwen3VLProcessor` + `Qwen2VLImageProcessor`, `patch_size=16, merge_size=2`, weights not yet downloaded), and `llguidance` JSON-schema constrained decoding on `Qwen/Qwen3.5-0.8B` tokenizer
 
 ## Stage 1: Data Preparation, Image Rendering & Zero-Leakage Splits (`scripts/02_prepare_splits_and_images.py`)
-- [ ] Render 300 DPI master PNGs and `32x32`-aligned (`<= 1792x1344`) PNGs to `data/images/`
-- [ ] Build deskewed `line_item_id`-grouped 12+4 JSON targets (`[MODE: DIRECT]` and `[MODE: GROUNDED]` `[0, 1000]` boxes) with consensus multi-box resolution
-- [ ] Build connected-component leakage graph (`cluster_id` + `phash <= 8` + fuzzy normalized `vendor_name` JW >= 0.92) and stratified disjoint splits (`train` ~3,300, `val` ~350, `test` ~400, `test_dense_ood` >15 rows)
-- [ ] Generate deterministic `test_degraded` PNGs (`data/images_degraded/`, seed `42`)
-- [ ] **Gate 1.1:** Assertions pass — zero overlapping `doc_id`, `cluster_id`, `component_id`; zero cross-split `phash <= 8` pairs; `max_docs_per_component <= 5` in `val`/`test`; exact `32px`-multiple PNG dimensions
+- [x] Render 300 DPI master PNGs and `32x32`-aligned (`<= 1792x1344`) PNGs to `data/images/` (`4,261` eligible single-page human-annotated DocILE docs, 100% RGB, exact `32px`-multiple dims)
+- [x] Build deskewed `line_item_id`-grouped 12+4 JSON targets (`[MODE: DIRECT]` and `[MODE: GROUNDED]` `[0, 1000]` boxes) with consensus multi-box resolution and full `multi_box_candidates` metadata (`1,425` docs with `|skew| >= 0.1°`; `1,101` all-null mapped rows across `78` docs dropped so every target row has >=1 active cell and valid `row_box`)
+- [x] Build connected-component leakage graph (`cluster_id` + `phash <= 8` + fuzzy normalized `vendor_name` JW >= 0.92 -> `655` `<=15`-row components; `>20` vs `1–20` components differed by `49.7pp` on `source` and `25.3pp` on `document_type`, so all components entered the disjoint split pool with `<=5` eval cap and zero recycling to `train`) and stratified disjoint splits (`train`: `3,134` docs / `365` comps; `val`: `346` docs / `145` comps; `test`: `396` docs / `145` comps; `test_dense_ood`: `29` docs / `14` comps; `229` eval-cap excess docs excluded, never recycled)
+- [x] Generate deterministic `test_degraded` PNGs (`data/images_degraded/`, `396` PNGs, seed `42`, rotation `[-1.5°, +1.5°]`, Gaussian blur `sigma in [0.5, 1.0]`, uneven illumination gradient, JPEG Q45 recompression, exact-matched `32px`-aligned dims)
+- [x] **Gate 1.1:** All assertions pass — zero overlapping `doc_id`, `cluster_id`, `component_id`; `0` cross-split `phash <= 8` pairs across all split pairs (including `test_dense_ood` vs `train`/`val`); `max_docs_per_component == 5` in `val`/`test`; 100% of `4,261` master PNGs and `396` degraded PNGs verified `32px`-aligned within `1792x1344`
 
 ## Stage 2: Deterministic Scorecard & Unit Tests (`scripts/06_scorecard.py` + `tests/`)
 - [ ] Implement canonical field normalizers (money, quantity, currency, dates, identifiers, free-text) and multi-box ground-truth candidate matching
