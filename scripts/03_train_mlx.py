@@ -39,7 +39,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
-from mlx.utils import tree_flatten, tree_map
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from PIL import Image
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -516,15 +516,235 @@ def build_optimizer(
 
 
 # ---------------------------------------------------------------------------
-# Checkpoint Saving & Top-K Retention
+# Checkpoint Saving, Crash-Safe Optimizer/Trainer State, Resume & Top-K Retention
 # ---------------------------------------------------------------------------
+TRAINER_STATE_FILENAME = "trainer_state.json"
+OPTIM_SUBDIR = "trainer_state"
+OPTIM_STATE_FILENAME = "optimizer_state.safetensors"
+OPTIM_INDEX_FILENAME = "optimizer_state.index.json"
+
+
+def serialize_rng_state() -> dict[str, Any]:
+    """Capture Python, NumPy, and MLX RNG state in JSON-serializable form."""
+    py_ver, py_internal, py_gauss = random.getstate()
+    np_name, np_keys, np_pos, np_has_gauss, np_cached_gauss = np.random.get_state()
+    try:
+        mx_key = mx.random.state[0].tolist()
+    except Exception:
+        mx_key = None
+    return {
+        "python": [int(py_ver), [int(x) for x in py_internal], py_gauss],
+        "numpy": {
+            "name": str(np_name),
+            "keys": [int(x) for x in np_keys.tolist()],
+            "pos": int(np_pos),
+            "has_gauss": int(np_has_gauss),
+            "cached_gaussian": float(np_cached_gauss),
+        },
+        "mlx_key": mx_key,
+    }
+
+
+def restore_rng_state(rng_data: dict[str, Any] | None, *, seed: int, global_step: int) -> None:
+    """Restore Python and NumPy RNG state and deterministically advance MLX RNG."""
+    if isinstance(rng_data, dict):
+        py_state = rng_data.get("python")
+        if isinstance(py_state, list) and len(py_state) == 3:
+            random.setstate((int(py_state[0]), tuple(int(x) for x in py_state[1]), py_state[2]))
+        np_state = rng_data.get("numpy")
+        if isinstance(np_state, dict):
+            np.random.set_state(
+                (
+                    str(np_state["name"]),
+                    np.array(np_state["keys"], dtype=np.uint32),
+                    int(np_state["pos"]),
+                    int(np_state["has_gauss"]),
+                    float(np_state["cached_gaussian"]),
+                )
+            )
+    # MLX _RandomState is not directly assignable in Python; seed deterministically by step
+    mx.random.seed(int(seed) + int(global_step))
+
+
+def save_optimizer_state(
+    optimizer: optim.Optimizer,
+    ckpt_dir: pathlib.Path,
+    *,
+    max_file_size_gb: int = 4,
+) -> list[str]:
+    """Persist full MLX optimizer state (AdamW or MultiOptimizer) under `ckpt_dir/trainer_state/`."""
+    from mlx_vlm.utils import make_shards
+
+    opt_dir = ckpt_dir / OPTIM_SUBDIR
+    opt_dir.mkdir(parents=True, exist_ok=True)
+    flat_items = tree_flatten(optimizer.state)
+    state_dict: dict[str, mx.array] = {}
+    for k, v in flat_items:
+        if isinstance(v, mx.array):
+            state_dict[k] = v
+        else:
+            state_dict[k] = mx.array(v)
+
+    if state_dict:
+        mx.eval(*state_dict.values())
+
+    shards = make_shards(state_dict, max_file_size_gb=max_file_size_gb)
+    n_shards = len(shards)
+    meta = {"format": "mlx", "optimizer_class": type(optimizer).__name__}
+    written_files: list[str] = []
+
+    if n_shards == 1:
+        out_file = opt_dir / OPTIM_STATE_FILENAME
+        mx.save_safetensors(str(out_file), shards[0], metadata=meta)
+        written_files.append(f"{OPTIM_SUBDIR}/{out_file.name}")
+    else:
+        total_size = sum(int(v.nbytes) for v in state_dict.values())
+        index_data: dict[str, Any] = {
+            "metadata": {"total_size": total_size, "optimizer_class": type(optimizer).__name__},
+            "weight_map": {},
+        }
+        for i, shard in enumerate(shards, start=1):
+            shard_name = f"optimizer_state-{i:05d}-of-{n_shards:05d}.safetensors"
+            mx.save_safetensors(str(opt_dir / shard_name), shard, metadata=meta)
+            written_files.append(f"{OPTIM_SUBDIR}/{shard_name}")
+            for k in shard.keys():
+                index_data["weight_map"][k] = shard_name
+        index_data["weight_map"] = {
+            k: index_data["weight_map"][k] for k in sorted(index_data["weight_map"])
+        }
+        (opt_dir / OPTIM_INDEX_FILENAME).write_text(
+            json.dumps(index_data, indent=2) + "\n", encoding="utf-8"
+        )
+        written_files.append(f"{OPTIM_SUBDIR}/{OPTIM_INDEX_FILENAME}")
+
+    return written_files
+
+
+def load_optimizer_state(
+    optimizer: optim.Optimizer,
+    ckpt_dir: pathlib.Path,
+    *,
+    expected_step: int,
+) -> None:
+    """Restore full MLX optimizer state (AdamW or MultiOptimizer) from `ckpt_dir/trainer_state/`."""
+    opt_dir = ckpt_dir / OPTIM_SUBDIR
+    index_path = opt_dir / OPTIM_INDEX_FILENAME
+    single_path = opt_dir / OPTIM_STATE_FILENAME
+    # Also support legacy root-level placement if ever encountered
+    if not index_path.is_file() and not single_path.is_file():
+        opt_dir = ckpt_dir
+        index_path = opt_dir / OPTIM_INDEX_FILENAME
+        single_path = opt_dir / OPTIM_STATE_FILENAME
+
+    loaded: dict[str, mx.array] = {}
+    if index_path.is_file():
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+        shard_names = sorted(set(index_data["weight_map"].values()))
+        for sname in shard_names:
+            shard_tensors = mx.load(str(opt_dir / sname))
+            loaded.update(shard_tensors)
+    elif single_path.is_file():
+        loaded = mx.load(str(single_path))
+    else:
+        raise FileNotFoundError(
+            f"Optimizer state not found in {ckpt_dir / OPTIM_SUBDIR} "
+            f"(expected {OPTIM_STATE_FILENAME} or {OPTIM_INDEX_FILENAME})."
+        )
+
+    state_tree = tree_unflatten(list(loaded.items()))
+    optimizer.state = state_tree
+    mx.eval(optimizer.state)
+
+    # Verify restored optimizer step matches trainer_state global_step
+    if isinstance(optimizer, optim.MultiOptimizer):
+        steps = [int(sub.step.item()) for sub in optimizer.optimizers]
+        if any(s != expected_step for s in steps):
+            raise RuntimeError(
+                f"Restored MultiOptimizer steps {steps} != expected global_step {expected_step}."
+            )
+    else:
+        restored_step = int(optimizer.step.item())
+        if restored_step != expected_step:
+            raise RuntimeError(
+                f"Restored optimizer step {restored_step} != expected global_step {expected_step}."
+            )
+
+
+def _read_trainer_state(ckpt_dir: pathlib.Path) -> dict[str, Any] | None:
+    ts_path = ckpt_dir / TRAINER_STATE_FILENAME
+    if not ts_path.is_file():
+        return None
+    try:
+        data = json.loads(ts_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "global_step" in data:
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def resolve_resume_checkpoint(
+    resume_arg: str,
+    out_dir: pathlib.Path,
+) -> pathlib.Path | None:
+    """Resolve `--resume` argument (`auto`, run dir, or explicit checkpoint dir).
+
+    - `--resume auto`: searches `out_dir/checkpoints/` for valid checkpoints containing
+      `trainer_state.json` (checking `latest`, `latest.prev`, and `epoch_*`) and returns
+      the one with the highest `global_step`, or `None` if none exist yet.
+    - Explicit checkpoint dir (contains `trainer_state.json`): returns it directly.
+    - Explicit run dir (contains `checkpoints/`): picks highest `global_step` inside it.
+    """
+    if resume_arg.strip().lower() == "auto":
+        ckpt_root = out_dir / "checkpoints"
+        if not ckpt_root.is_dir():
+            return None
+        candidates: list[tuple[int, int, pathlib.Path]] = []
+        for sub in ckpt_root.iterdir():
+            if not sub.is_dir() or sub.name.endswith(".tmp"):
+                continue
+            ts = _read_trainer_state(sub)
+            if ts is None:
+                continue
+            # Prefer epoch_end over mid_epoch on identical global_step
+            is_epoch_end = 1 if ts.get("epoch_completed") else 0
+            candidates.append((int(ts["global_step"]), is_epoch_end, sub))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        return candidates[-1][2]
+
+    p = pathlib.Path(resume_arg)
+    if not p.is_absolute():
+        p = REPO_ROOT / p
+    if not p.exists():
+        raise FileNotFoundError(f"--resume path does not exist: {p}")
+    if _read_trainer_state(p) is not None:
+        return p
+    if (p / "checkpoints").is_dir():
+        found = resolve_resume_checkpoint("auto", p)
+        if found is None:
+            raise FileNotFoundError(
+                f"No resumable checkpoint with {TRAINER_STATE_FILENAME} found under {p / 'checkpoints'}."
+            )
+        return found
+    raise FileNotFoundError(
+        f"--resume directory {p} is missing {TRAINER_STATE_FILENAME} (not a resumable checkpoint)."
+    )
+
+
 def copy_source_sidecar_files(source_model_path: pathlib.Path, dest_dir: pathlib.Path) -> None:
     """Copy config/tokenizer/processor files verbatim from HF cache (preserving Qwen3.5 tokenizer.json)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     for pattern in ("*.json", "*.jinja", "*.txt", "*.py", "*.model"):
         for src_str in glob.glob(str(source_model_path / pattern)):
             src = pathlib.Path(src_str)
-            if src.name == "model.safetensors.index.json":
+            if src.name in (
+                "model.safetensors.index.json",
+                TRAINER_STATE_FILENAME,
+                OPTIM_INDEX_FILENAME,
+                "checkpoint_meta.json",
+            ):
                 continue
             dst = dest_dir / src.name
             if dst.exists():
@@ -539,8 +759,10 @@ def save_checkpoint(
     train_type: str,
     source_model_path: pathlib.Path,
     metadata: dict[str, Any],
+    optimizer: optim.Optimizer | None = None,
+    trainer_state: dict[str, Any] | None = None,
 ) -> None:
-    """Save either a standalone full MLX checkpoint dir or a LoRA adapter dir."""
+    """Save standalone MLX checkpoint (or LoRA adapter) plus optional optimizer & trainer state."""
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     if train_type == "lora":
         from mlx_vlm.trainer.common.utils import save_trainable_weights
@@ -552,10 +774,58 @@ def save_checkpoint(
         save_weights(ckpt_dir, model, donate_weights=False)
         copy_source_sidecar_files(source_model_path, ckpt_dir)
 
+    if optimizer is not None:
+        save_optimizer_state(optimizer, ckpt_dir)
+
     (ckpt_dir / "checkpoint_meta.json").write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+    # Write trainer_state.json LAST as the atomic completeness marker
+    if trainer_state is not None:
+        (ckpt_dir / TRAINER_STATE_FILENAME).write_text(
+            json.dumps(trainer_state, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+
+def save_atomic_latest_checkpoint(
+    model: nn.Module,
+    ckpt_root: pathlib.Path,
+    *,
+    train_type: str,
+    source_model_path: pathlib.Path,
+    metadata: dict[str, Any],
+    optimizer: optim.Optimizer | None,
+    trainer_state: dict[str, Any],
+) -> pathlib.Path:
+    """Atomically write rolling mid-epoch checkpoint to `ckpt_root/latest`."""
+    ckpt_root.mkdir(parents=True, exist_ok=True)
+    tmp_dir = ckpt_root / "latest.tmp"
+    latest_dir = ckpt_root / "latest"
+    prev_dir = ckpt_root / "latest.prev"
+
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    save_checkpoint(
+        model,
+        tmp_dir,
+        train_type=train_type,
+        source_model_path=source_model_path,
+        metadata=metadata,
+        optimizer=optimizer,
+        trainer_state=trainer_state,
+    )
+
+    if prev_dir.exists():
+        shutil.rmtree(prev_dir)
+    if latest_dir.exists():
+        latest_dir.rename(prev_dir)
+    tmp_dir.rename(latest_dir)
+    if prev_dir.exists():
+        shutil.rmtree(prev_dir)
+    return latest_dir
 
 
 def prune_checkpoints(
@@ -564,6 +834,7 @@ def prune_checkpoints(
     *,
     sort_key: str,
     higher_is_better: bool,
+    protected_paths: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Retain only the top-K checkpoint directories on disk."""
     if keep_top_k <= 0 or len(ckpt_records) <= keep_top_k:
@@ -575,12 +846,17 @@ def prune_checkpoints(
     )
     keep = ranked[:keep_top_k]
     drop = ranked[keep_top_k:]
+    protected = protected_paths or set()
+    final_keep = list(keep)
     for rec in drop:
+        if rec["path"] in protected:
+            final_keep.append(rec)
+            continue
         p = pathlib.Path(rec["path"])
         if p.exists() and p.is_dir():
             shutil.rmtree(p)
             print(f"[ckpt] Pruned checkpoint {p} ({sort_key}={rec[sort_key]:.4f})")
-    return keep
+    return final_keep
 
 
 # ---------------------------------------------------------------------------
@@ -859,6 +1135,32 @@ def run_verify_sample_only(
 # ---------------------------------------------------------------------------
 # Main Training Loop
 # ---------------------------------------------------------------------------
+def _load_resumed_step_history(
+    log_jsonl: pathlib.Path,
+    max_step: int,
+) -> list[dict[str, Any]]:
+    """Read `train_log.jsonl` up to `max_step`, deduplicating and rewriting cleanly."""
+    if not log_jsonl.is_file():
+        return []
+    by_step: dict[int, dict[str, Any]] = {}
+    for line in log_jsonl.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        s = int(row.get("step", 0))
+        if 1 <= s <= max_step:
+            by_step[s] = row
+    ordered = [by_step[k] for k in sorted(by_step.keys())]
+    with log_jsonl.open("w", encoding="utf-8") as f:
+        for row in ordered:
+            f.write(json.dumps(row) + "\n")
+    return ordered
+
+
 def train(args: argparse.Namespace) -> dict[str, Any]:
     from mlx_vlm import load
     from mlx_vlm.utils import get_model_path
@@ -878,17 +1180,65 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     out_dir = args.output_dir or (REPO_ROOT / "outputs" / args.run_id)
     out_dir.mkdir(parents=True, exist_ok=True)
+    log_jsonl = out_dir / "train_log.jsonl"
+    ckpt_root = out_dir / "checkpoints"
 
+    train_split_sha = file_sha256(args.train_split)
     train_records = json.loads(args.train_split.read_text(encoding="utf-8"))
     if args.max_docs is not None:
         train_records = train_records[: args.max_docs]
     if not train_records:
         raise ValueError(f"No training records loaded from {args.train_split}")
 
+    # Resolve optional `--resume` checkpoint before loading model weights
+    resume_ckpt_dir: pathlib.Path | None = None
+    resumed_state: dict[str, Any] | None = None
+    if args.resume is not None:
+        resume_ckpt_dir = resolve_resume_checkpoint(args.resume, out_dir)
+        if resume_ckpt_dir is None:
+            print(
+                f"[resume] No existing resumable checkpoint under {ckpt_root}; starting fresh."
+            )
+        else:
+            resumed_state = _read_trainer_state(resume_ckpt_dir)
+            if resumed_state is None:
+                raise RuntimeError(
+                    f"Failed to read {TRAINER_STATE_FILENAME} from {resume_ckpt_dir}"
+                )
+            # Strict compatibility checks so resumed runs cannot silently mix configs
+            checks = [
+                ("train_type", args.train_type),
+                ("mode", args.mode),
+                ("match_optimizer_steps", bool(args.match_optimizer_steps)),
+                ("seed", int(args.seed)),
+                ("grad_accum", int(args.grad_accum)),
+                ("n_train_docs", len(train_records)),
+                ("train_split_sha256", train_split_sha),
+            ]
+            for field, cur_val in checks:
+                saved_val = resumed_state.get(field)
+                if saved_val != cur_val:
+                    raise ValueError(
+                        f"--resume config mismatch on `{field}`: "
+                        f"checkpoint has {saved_val!r} vs CLI {cur_val!r}."
+                    )
+            print(
+                f"[resume] Resuming from {resume_ckpt_dir} "
+                f"(epoch={resumed_state['epoch']}, global_step={resumed_state['global_step']}, "
+                f"epoch_completed={resumed_state['epoch_completed']}, "
+                f"next_ex_idx={resumed_state['next_ex_idx']})"
+            )
+
     source_model_path = pathlib.Path(get_model_path(args.model))
     t0 = time.perf_counter()
-    print(f"[train] Loading model {args.model} ({source_model_path}) ...")
-    model, processor = load(args.model)
+
+    if resume_ckpt_dir is not None and args.train_type != "lora":
+        print(f"[train] Loading resumed full weights from {resume_ckpt_dir} ...")
+        model, processor = load(str(resume_ckpt_dir))
+    else:
+        print(f"[train] Loading model {args.model} ({source_model_path}) ...")
+        model, processor = load(args.model)
+
     img_proc_info = configure_image_processor_no_downscale(processor, args.max_pixels)
     image_token_id = int(model.config.image_token_index)
 
@@ -905,28 +1255,64 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
     )
+
+    if resume_ckpt_dir is not None and args.train_type == "lora":
+        adapters_file = resume_ckpt_dir / "adapters.safetensors"
+        if not adapters_file.is_file():
+            raise FileNotFoundError(f"Missing LoRA adapters file for resume: {adapters_file}")
+        loaded_adapters = mx.load(str(adapters_file))
+        expected_keys = {k for k, _ in tree_flatten(model.trainable_parameters())}
+        loaded_keys = set(loaded_adapters.keys())
+        if loaded_keys != expected_keys:
+            missing = sorted(expected_keys - loaded_keys)[:5]
+            extra = sorted(loaded_keys - expected_keys)[:5]
+            raise RuntimeError(
+                f"LoRA adapter key mismatch on resume: missing={missing}, extra={extra}"
+            )
+        model.update(tree_unflatten(list(loaded_adapters.items())))
+        mx.eval(model.parameters())
+        print(f"[resume] Loaded LoRA adapter weights from {adapters_file} ({len(loaded_keys)} tensors).")
+
     print(
         f"[train] train_type={args.train_type} | mode={args.mode} | "
         f"trainable={param_info['trainable_params']:,}/{param_info['total_params']:,} "
         f"({param_info['trainable_pct']:.3f}%) | groups={param_info['trainable_by_group']}"
     )
 
-    # Calculate exact step counts
+    # Calculate exact step counts (schedule always reflects full epoch budget so --max-steps
+    # stops cleanly without warping the cosine LR schedule across save/resume boundaries)
     examples_per_epoch = (
         len(train_records)
         if (args.mode == "direct" or args.match_optimizer_steps)
         else 2 * len(train_records)
     )
     steps_per_epoch = math.ceil(examples_per_epoch / args.grad_accum)
-    total_steps = steps_per_epoch * args.epochs
-    if args.max_steps is not None:
-        total_steps = min(total_steps, args.max_steps)
-    warmup_steps = max(1, int(round(total_steps * args.warmup_ratio))) if total_steps > 2 else 0
+    schedule_total_steps = steps_per_epoch * args.epochs
+    target_stop_step = (
+        min(schedule_total_steps, args.max_steps)
+        if args.max_steps is not None
+        else schedule_total_steps
+    )
+    warmup_steps = (
+        max(1, int(round(schedule_total_steps * args.warmup_ratio)))
+        if schedule_total_steps > 2
+        else 0
+    )
+
+    if resumed_state is not None:
+        saved_sched_steps = int(resumed_state.get("schedule_total_steps", schedule_total_steps))
+        saved_warmup_steps = int(resumed_state.get("warmup_steps", warmup_steps))
+        if saved_sched_steps != schedule_total_steps or saved_warmup_steps != warmup_steps:
+            raise ValueError(
+                f"--resume schedule mismatch: checkpoint has "
+                f"(schedule_total_steps={saved_sched_steps}, warmup_steps={saved_warmup_steps}) "
+                f"vs CLI ({schedule_total_steps}, {warmup_steps})."
+            )
 
     optimizer, opt_info = build_optimizer(
         model,
         train_type=args.train_type,
-        total_steps=total_steps,
+        total_steps=schedule_total_steps,
         warmup_steps=warmup_steps,
         lr=lr,
         lr_vit=args.lr_vit,
@@ -935,225 +1321,426 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         min_lr_ratio=args.min_lr_ratio,
         weight_decay=args.weight_decay,
     )
+
+    ckpt_records: list[dict[str, Any]] = []
+    step_history: list[dict[str, Any]] = []
+    global_step = 0
+    start_epoch = 1
+    resume_ex_idx = 0
+    resume_epoch_loss_sum = 0.0
+    resume_epoch_tokens_sum = 0
+    resume_epoch_micro_count = 0
+    prior_runtime_sec = 0.0
+    resumed_from_str: str | None = None
+
+    if resume_ckpt_dir is not None and resumed_state is not None:
+        global_step = int(resumed_state["global_step"])
+        load_optimizer_state(optimizer, resume_ckpt_dir, expected_step=global_step)
+        restore_rng_state(
+            resumed_state.get("rng_state"),
+            seed=args.seed,
+            global_step=global_step,
+        )
+        prior_runtime_sec = float(resumed_state.get("elapsed_runtime_sec", 0.0))
+        ckpt_records = list(resumed_state.get("ckpt_records", []))
+        step_history = _load_resumed_step_history(log_jsonl, global_step)
+        resumed_from_str = str(resume_ckpt_dir)
+
+        if bool(resumed_state["epoch_completed"]):
+            start_epoch = int(resumed_state["epoch"]) + 1
+            resume_ex_idx = 0
+        else:
+            start_epoch = int(resumed_state["epoch"])
+            resume_ex_idx = int(resumed_state["next_ex_idx"])
+            resume_epoch_loss_sum = float(resumed_state.get("epoch_loss_sum", 0.0))
+            resume_epoch_tokens_sum = int(resumed_state.get("epoch_tokens_sum", 0))
+            resume_epoch_micro_count = int(resumed_state.get("epoch_micro_count", 0))
+
+        print(
+            f"[resume] Restored optimizer state (step={global_step}), RNG state, "
+            f"{len(step_history)} logged steps, starting at epoch {start_epoch} ex_idx={resume_ex_idx}."
+        )
+    else:
+        # Fresh run: ensure train_log.jsonl starts clean
+        if log_jsonl.exists():
+            log_jsonl.unlink()
+
     print(
         f"[train] docs={len(train_records)} | examples/epoch={examples_per_epoch} | "
-        f"grad_accum={args.grad_accum} | epochs={args.epochs} | total_steps={total_steps} | "
-        f"warmup_steps={warmup_steps} | opt={opt_info}"
+        f"grad_accum={args.grad_accum} | epochs={args.epochs} | "
+        f"schedule_total_steps={schedule_total_steps} | target_stop_step={target_stop_step} | "
+        f"warmup_steps={warmup_steps} | save_every_steps={args.save_every_steps} | opt={opt_info}"
     )
 
     loss_and_grad_fn = nn.value_and_grad(model, compute_sft_loss)
-
-    log_jsonl = out_dir / "train_log.jsonl"
-    ckpt_root = out_dir / "checkpoints"
-    ckpt_records: list[dict[str, Any]] = []
-    step_history: list[dict[str, Any]] = []
-
-    global_step = 0
+    max_train_peak_bytes = mx.get_peak_memory()
     stop_early = False
 
-    for epoch in range(1, args.epochs + 1):
-        model.train()
-        epoch_examples = build_epoch_examples(
-            train_records,
-            mode=args.mode,
-            epoch_idx=epoch - 1,
-            seed=args.seed,
-            match_optimizer_steps=args.match_optimizer_steps,
+    def _build_trainer_state(
+        *,
+        epoch_num: int,
+        epoch_completed: bool,
+        next_ex_idx: int,
+        ep_loss_sum: float,
+        ep_tokens_sum: int,
+        ep_micro_count: int,
+        kind: str,
+    ) -> dict[str, Any]:
+        return {
+            "format_version": 1,
+            "run_id": args.run_id,
+            "model_id": args.model,
+            "train_type": args.train_type,
+            "mode": args.mode,
+            "match_optimizer_steps": bool(args.match_optimizer_steps),
+            "train_split_sha256": train_split_sha,
+            "n_train_docs": len(train_records),
+            "seed": int(args.seed),
+            "epochs": int(args.epochs),
+            "grad_accum": int(args.grad_accum),
+            "schedule_total_steps": int(schedule_total_steps),
+            "warmup_steps": int(warmup_steps),
+            "global_step": int(global_step),
+            "epoch": int(epoch_num),
+            "epoch_completed": bool(epoch_completed),
+            "next_ex_idx": int(next_ex_idx),
+            "epoch_loss_sum": float(ep_loss_sum),
+            "epoch_tokens_sum": int(ep_tokens_sum),
+            "epoch_micro_count": int(ep_micro_count),
+            "elapsed_runtime_sec": round(prior_runtime_sec + (time.perf_counter() - t0), 3),
+            "rng_state": serialize_rng_state(),
+            "ckpt_records": ckpt_records,
+            "checkpoint_kind": kind,
+            "saved_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+    if global_step >= target_stop_step or start_epoch > args.epochs:
+        print(
+            f"[resume] Checkpoint already at global_step={global_step} "
+            f"(target_stop_step={target_stop_step}, start_epoch={start_epoch}/{args.epochs}); "
+            "nothing left to train."
         )
-        epoch_t0 = time.perf_counter()
-        epoch_loss_sum = 0.0
-        epoch_tokens_sum = 0
-        epoch_micro_count = 0
-
-        accum_grads = None
-        accum_loss_sum = 0.0
-        accum_tokens = 0
-        accum_count = 0
-        step_t0 = time.perf_counter()
-
-        for ex_idx, (rec, sample_mode) in enumerate(epoch_examples):
-            sample = build_training_sample(
-                processor,
-                rec,
-                sample_mode,
-                image_token_id=image_token_id,
-                verify_prefix_via_processor=(global_step == 0 and ex_idx == 0),
+    else:
+        for epoch in range(start_epoch, args.epochs + 1):
+            model.train()
+            epoch_examples = build_epoch_examples(
+                train_records,
+                mode=args.mode,
+                epoch_idx=epoch - 1,
+                seed=args.seed,
+                match_optimizer_steps=args.match_optimizer_steps,
             )
-            input_ids = mx.array(sample["input_ids"][None, :])
-            pixel_values = mx.array(sample["pixel_values"])
-            image_grid_thw = mx.array(sample["image_grid_thw"])
-            labels = mx.array(sample["labels"][None, :])
-            active_len = int(sample["active_len"])
-
-            (loss, n_active), grads = loss_and_grad_fn(
-                model, input_ids, pixel_values, image_grid_thw, labels, active_len
-            )
-
-            if accum_grads is None:
-                accum_grads = grads
+            epoch_t0 = time.perf_counter()
+            if epoch == start_epoch and resume_ex_idx > 0:
+                ex_start = resume_ex_idx
+                epoch_loss_sum = resume_epoch_loss_sum
+                epoch_tokens_sum = resume_epoch_tokens_sum
+                epoch_micro_count = resume_epoch_micro_count
+                resume_ex_idx = 0
             else:
-                accum_grads = tree_map(lambda a, b: a + b, accum_grads, grads)
+                ex_start = 0
+                epoch_loss_sum = 0.0
+                epoch_tokens_sum = 0
+                epoch_micro_count = 0
 
-            # Force evaluation after every micro-step so MLX frees activation graphs immediately
-            mx.eval(loss, n_active, accum_grads)
-            del grads, input_ids, pixel_values, image_grid_thw, labels
+            accum_grads = None
+            accum_loss_sum = 0.0
+            accum_tokens = 0
+            accum_count = 0
+            step_t0 = time.perf_counter()
+            epoch_finished_cleanly = False
 
-            loss_val = float(loss.item())
-            tok_val = int(n_active.item())
-            if not math.isfinite(loss_val):
-                raise RuntimeError(f"Non-finite training loss encountered at doc {rec['doc_id']}: {loss_val}")
+            for ex_idx in range(ex_start, len(epoch_examples)):
+                rec, sample_mode = epoch_examples[ex_idx]
+                sample = build_training_sample(
+                    processor,
+                    rec,
+                    sample_mode,
+                    image_token_id=image_token_id,
+                    verify_prefix_via_processor=(global_step == 0 and ex_idx == 0),
+                )
+                input_ids = mx.array(sample["input_ids"][None, :])
+                pixel_values = mx.array(sample["pixel_values"])
+                image_grid_thw = mx.array(sample["image_grid_thw"])
+                labels = mx.array(sample["labels"][None, :])
+                active_len = int(sample["active_len"])
 
-            accum_loss_sum += loss_val
-            accum_tokens += tok_val
-            accum_count += 1
-            epoch_loss_sum += loss_val
-            epoch_tokens_sum += tok_val
-            epoch_micro_count += 1
+                (loss, n_active), grads = loss_and_grad_fn(
+                    model, input_ids, pixel_values, image_grid_thw, labels, active_len
+                )
 
-            is_last_in_epoch = ex_idx == len(epoch_examples) - 1
-            if accum_count >= args.grad_accum or is_last_in_epoch:
-                inv_k = 1.0 / float(accum_count)
-                mean_grads = tree_map(lambda g: g * inv_k, accum_grads)
-                mean_grads, grad_norm = clip_grad_norm(mean_grads, args.grad_clip)
-
-                updated = optimizer.apply_gradients(mean_grads, model.trainable_parameters())
-                model.update(updated)
-                mx.eval(model.parameters(), optimizer.state)
-
-                del accum_grads, mean_grads, updated
-                accum_grads = None
-                mx.clear_cache()
-
-                global_step += 1
-                step_sec = time.perf_counter() - step_t0
-                step_loss = accum_loss_sum / float(accum_count)
-                peak_gb = mx.get_peak_memory() / (1024**3)
-                active_gb = mx.get_active_memory() / (1024**3)
-
-                if args.train_type == "full-difflr-vit":
-                    lr_logged = {
-                        "proj": float(optimizer.optimizers[0].learning_rate.item()),
-                        "vit": float(optimizer.optimizers[1].learning_rate.item()),
-                        "dec": float(optimizer.optimizers[2].learning_rate.item()),
-                    }
+                if accum_grads is None:
+                    accum_grads = grads
                 else:
-                    lr_logged = float(optimizer.learning_rate.item())
+                    accum_grads = tree_map(lambda a, b: a + b, accum_grads, grads)
 
-                row = {
-                    "epoch": epoch,
-                    "step": global_step,
-                    "micro_steps": accum_count,
-                    "loss": round(step_loss, 5),
-                    "grad_norm": round(grad_norm, 4),
-                    "active_tokens": accum_tokens,
-                    "step_sec": round(step_sec, 3),
-                    "lr": lr_logged,
-                    "active_mem_gb": round(active_gb, 3),
-                    "peak_mem_gb": round(peak_gb, 3),
-                }
-                step_history.append(row)
-                with log_jsonl.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(row) + "\n")
+                # Force evaluation after every micro-step so MLX frees activation graphs immediately
+                mx.eval(loss, n_active, accum_grads)
+                del grads, input_ids, pixel_values, image_grid_thw, labels
 
-                if global_step == 1 or global_step % args.log_every == 0 or is_last_in_epoch:
-                    print(
-                        f"  [ep {epoch}/{args.epochs} | step {global_step}/{total_steps}] "
-                        f"loss={step_loss:.4f} | gnorm={grad_norm:.3f} | "
-                        f"toks={accum_tokens} | {step_sec:.2f}s/step | "
-                        f"active={active_gb:.2f}GB | peak={peak_gb:.2f}GB"
+                loss_val = float(loss.item())
+                tok_val = int(n_active.item())
+                if not math.isfinite(loss_val):
+                    raise RuntimeError(
+                        f"Non-finite training loss encountered at doc {rec['doc_id']}: {loss_val}"
                     )
 
-                accum_loss_sum = 0.0
-                accum_tokens = 0
-                accum_count = 0
-                step_t0 = time.perf_counter()
+                accum_loss_sum += loss_val
+                accum_tokens += tok_val
+                accum_count += 1
+                epoch_loss_sum += loss_val
+                epoch_tokens_sum += tok_val
+                epoch_micro_count += 1
 
-                if args.max_steps is not None and global_step >= args.max_steps:
-                    stop_early = True
-                    break
+                is_last_in_epoch = ex_idx == len(epoch_examples) - 1
+                if accum_count >= args.grad_accum or is_last_in_epoch:
+                    inv_k = 1.0 / float(accum_count)
+                    mean_grads = tree_map(lambda g: g * inv_k, accum_grads)
+                    mean_grads, grad_norm = clip_grad_norm(mean_grads, args.grad_clip)
 
-        epoch_sec = time.perf_counter() - epoch_t0
-        epoch_mean_loss = epoch_loss_sum / max(epoch_micro_count, 1)
-        print(
-            f"[train] Epoch {epoch}/{args.epochs} finished in {epoch_sec:.1f}s | "
-            f"mean_loss={epoch_mean_loss:.4f} | active_tokens={epoch_tokens_sum:,} | "
-            f"peak_metal={mx.get_peak_memory() / (1024**3):.2f} GB"
-        )
+                    updated = optimizer.apply_gradients(mean_grads, model.trainable_parameters())
+                    model.update(updated)
+                    mx.eval(model.parameters(), optimizer.state)
 
-        # Save per-epoch checkpoint (unless --no-save-checkpoints)
-        if args.save_checkpoints:
-            ckpt_dir = ckpt_root / f"epoch_{epoch:02d}"
-            ckpt_meta = {
-                "run_id": args.run_id,
-                "epoch": epoch,
-                "global_step": global_step,
-                "train_type": args.train_type,
-                "mode": args.mode,
-                "epoch_mean_loss": round(epoch_mean_loss, 6),
-                "peak_metal_memory_mb": round(mx.get_peak_memory() / (1024**2), 2),
-            }
+                    del accum_grads, mean_grads, updated
+                    accum_grads = None
+                    mx.clear_cache()
 
-            # Optional per-epoch `val` evaluation ([MODE: DIRECT]) for checkpoint ranking
-            val_f1 = None
-            if args.eval_val_each_epoch:
-                eval_mod = _import_eval_module()
-                val_out_dir = out_dir / f"val_epoch_{epoch:02d}"
-                print(f"[train] Running val [MODE: DIRECT] evaluation for epoch {epoch} ...")
-                val_metrics = eval_mod.evaluate_loaded_model(
-                    model=model,
-                    processor=processor,
-                    model_id=args.model,
-                    adapter_path=str(ckpt_dir) if args.train_type == "lora" else None,
-                    split_path=args.val_split,
-                    output_dir=val_out_dir,
-                    run_id=f"{args.run_id}_val_ep{epoch:02d}",
-                    few_shot=0,
-                    train_split_path=args.train_split,
-                    decoding_mode="raw",
-                    max_samples=args.val_max_samples,
-                    max_new_tokens=2048,
-                    use_degraded=False,
-                    quantization_bits=16,
+                    global_step += 1
+                    step_sec = time.perf_counter() - step_t0
+                    step_loss = accum_loss_sum / float(accum_count)
+                    cur_peak_bytes = mx.get_peak_memory()
+                    if cur_peak_bytes > max_train_peak_bytes:
+                        max_train_peak_bytes = cur_peak_bytes
+                    peak_gb = cur_peak_bytes / (1024**3)
+                    active_gb = mx.get_active_memory() / (1024**3)
+
+                    if args.train_type == "full-difflr-vit":
+                        lr_logged = {
+                            "proj": float(optimizer.optimizers[0].learning_rate.item()),
+                            "vit": float(optimizer.optimizers[1].learning_rate.item()),
+                            "dec": float(optimizer.optimizers[2].learning_rate.item()),
+                        }
+                    else:
+                        lr_logged = float(optimizer.learning_rate.item())
+
+                    row = {
+                        "epoch": epoch,
+                        "step": global_step,
+                        "micro_steps": accum_count,
+                        "loss": round(step_loss, 5),
+                        "grad_norm": round(grad_norm, 4),
+                        "active_tokens": accum_tokens,
+                        "step_sec": round(step_sec, 3),
+                        "lr": lr_logged,
+                        "active_mem_gb": round(active_gb, 3),
+                        "peak_mem_gb": round(peak_gb, 3),
+                    }
+                    step_history.append(row)
+                    with log_jsonl.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(row) + "\n")
+
+                    if global_step == 1 or global_step % args.log_every == 0 or is_last_in_epoch:
+                        print(
+                            f"  [ep {epoch}/{args.epochs} | step {global_step}/{schedule_total_steps}] "
+                            f"loss={step_loss:.4f} | gnorm={grad_norm:.3f} | "
+                            f"toks={accum_tokens} | {step_sec:.2f}s/step | "
+                            f"active={active_gb:.2f}GB | peak={peak_gb:.2f}GB"
+                        )
+
+                    accum_loss_sum = 0.0
+                    accum_tokens = 0
+                    accum_count = 0
+
+                    hit_max_steps = args.max_steps is not None and global_step >= args.max_steps
+                    should_save_mid = (
+                        args.save_checkpoints
+                        and not is_last_in_epoch
+                        and (
+                            (args.save_every_steps > 0 and global_step % args.save_every_steps == 0)
+                            or hit_max_steps
+                        )
+                    )
+                    if should_save_mid:
+                        mid_t0 = time.perf_counter()
+                        mid_meta = {
+                            "run_id": args.run_id,
+                            "epoch": epoch,
+                            "global_step": global_step,
+                            "next_ex_idx": ex_idx + 1,
+                            "epoch_completed": False,
+                            "train_type": args.train_type,
+                            "mode": args.mode,
+                            "step_loss": round(step_loss, 6),
+                            "peak_metal_memory_mb": round(max_train_peak_bytes / (1024**2), 2),
+                        }
+                        mid_state = _build_trainer_state(
+                            epoch_num=epoch,
+                            epoch_completed=False,
+                            next_ex_idx=ex_idx + 1,
+                            ep_loss_sum=epoch_loss_sum,
+                            ep_tokens_sum=epoch_tokens_sum,
+                            ep_micro_count=epoch_micro_count,
+                            kind="mid_epoch",
+                        )
+                        latest_path = save_atomic_latest_checkpoint(
+                            model,
+                            ckpt_root,
+                            train_type=args.train_type,
+                            source_model_path=source_model_path,
+                            metadata=mid_meta,
+                            optimizer=optimizer if args.save_optimizer_state else None,
+                            trainer_state=mid_state,
+                        )
+                        mx.clear_cache()
+                        print(
+                            f"  [ckpt] Saved crash-safe mid-epoch checkpoint -> {latest_path} "
+                            f"(ep {epoch}, step {global_step}/{schedule_total_steps}, "
+                            f"next_ex_idx={ex_idx + 1}/{len(epoch_examples)}, "
+                            f"{time.perf_counter() - mid_t0:.1f}s)"
+                        )
+
+                    step_t0 = time.perf_counter()
+
+                    if is_last_in_epoch:
+                        epoch_finished_cleanly = True
+                    if hit_max_steps:
+                        stop_early = True
+                        break
+
+            if not epoch_finished_cleanly:
+                print(
+                    f"[train] Stopped mid-epoch {epoch}/{args.epochs} at step {global_step}/{schedule_total_steps} "
+                    f"(micro_steps_done={epoch_micro_count}/{len(epoch_examples)})."
                 )
-                val_f1 = float(val_metrics["headline"]["all_slot_micro_f1"])
-                ckpt_meta["val_all_slot_micro_f1"] = val_f1
-                print(f"[train] Epoch {epoch} val All-Slot Micro F1 = {val_f1 * 100:.2f}%")
+                break
 
-            save_checkpoint(
-                model,
-                ckpt_dir,
-                train_type=args.train_type,
-                source_model_path=source_model_path,
-                metadata=ckpt_meta,
+            epoch_sec = time.perf_counter() - epoch_t0
+            epoch_mean_loss = epoch_loss_sum / max(epoch_micro_count, 1)
+            print(
+                f"[train] Epoch {epoch}/{args.epochs} finished in {epoch_sec:.1f}s | "
+                f"mean_loss={epoch_mean_loss:.4f} | active_tokens={epoch_tokens_sum:,} | "
+                f"peak_metal={max_train_peak_bytes / (1024**3):.2f} GB"
             )
-            ckpt_records.append(
-                {
+
+            # Save per-epoch checkpoint FIRST (crash-safe even if optional val eval fails)
+            if args.save_checkpoints:
+                ckpt_dir = ckpt_root / f"epoch_{epoch:02d}"
+                ckpt_meta = {
+                    "run_id": args.run_id,
                     "epoch": epoch,
+                    "global_step": global_step,
+                    "epoch_completed": True,
+                    "train_type": args.train_type,
+                    "mode": args.mode,
+                    "epoch_mean_loss": round(epoch_mean_loss, 6),
+                    "peak_metal_memory_mb": round(max_train_peak_bytes / (1024**2), 2),
+                }
+                ckpt_rec = {
+                    "epoch": epoch,
+                    "global_step": global_step,
                     "path": str(ckpt_dir),
                     "epoch_mean_loss": epoch_mean_loss,
-                    "val_all_slot_micro_f1": val_f1,
+                    "val_all_slot_micro_f1": None,
                 }
-            )
-            if args.eval_val_each_epoch:
-                ckpt_records = prune_checkpoints(
-                    ckpt_records,
-                    args.keep_top_k,
-                    sort_key="val_all_slot_micro_f1",
-                    higher_is_better=True,
+                # Replace any prior record for this epoch if re-run
+                ckpt_records = [r for r in ckpt_records if r.get("epoch") != epoch]
+                ckpt_records.append(ckpt_rec)
+
+                ep_state = _build_trainer_state(
+                    epoch_num=epoch,
+                    epoch_completed=True,
+                    next_ex_idx=len(epoch_examples),
+                    ep_loss_sum=epoch_loss_sum,
+                    ep_tokens_sum=epoch_tokens_sum,
+                    ep_micro_count=epoch_micro_count,
+                    kind="epoch_end",
                 )
-            else:
-                ckpt_records = prune_checkpoints(
-                    ckpt_records,
-                    args.keep_top_k,
-                    sort_key="epoch_mean_loss",
-                    higher_is_better=False,
+                save_t0 = time.perf_counter()
+                save_checkpoint(
+                    model,
+                    ckpt_dir,
+                    train_type=args.train_type,
+                    source_model_path=source_model_path,
+                    metadata=ckpt_meta,
+                    optimizer=optimizer if args.save_optimizer_state else None,
+                    trainer_state=ep_state,
+                )
+                print(
+                    f"[ckpt] Saved full epoch checkpoint -> {ckpt_dir} "
+                    f"(step={global_step}, optimizer_state={args.save_optimizer_state}, "
+                    f"{time.perf_counter() - save_t0:.1f}s)"
                 )
 
-        if stop_early:
-            break
+                # Optional per-epoch `val` evaluation ([MODE: DIRECT]) for checkpoint ranking
+                val_f1 = None
+                if args.eval_val_each_epoch:
+                    eval_mod = _import_eval_module()
+                    val_out_dir = out_dir / f"val_epoch_{epoch:02d}"
+                    print(f"[train] Running val [MODE: DIRECT] evaluation for epoch {epoch} ...")
+                    val_metrics = eval_mod.evaluate_loaded_model(
+                        model=model,
+                        processor=processor,
+                        model_id=args.model,
+                        adapter_path=str(ckpt_dir) if args.train_type == "lora" else None,
+                        split_path=args.val_split,
+                        output_dir=val_out_dir,
+                        run_id=f"{args.run_id}_val_ep{epoch:02d}",
+                        few_shot=0,
+                        train_split_path=args.train_split,
+                        decoding_mode="raw",
+                        max_samples=args.val_max_samples,
+                        max_new_tokens=2048,
+                        use_degraded=False,
+                        quantization_bits=16,
+                    )
+                    val_f1 = float(val_metrics["headline"]["all_slot_micro_f1"])
+                    ckpt_meta["val_all_slot_micro_f1"] = val_f1
+                    ckpt_rec["val_all_slot_micro_f1"] = val_f1
+                    (ckpt_dir / "checkpoint_meta.json").write_text(
+                        json.dumps(ckpt_meta, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+                    print(f"[train] Epoch {epoch} val All-Slot Micro F1 = {val_f1 * 100:.2f}%")
 
-    total_sec = time.perf_counter() - t0
-    peak_bytes = mx.get_peak_memory()
+                # Protect current epoch while more epochs remain so resume never loses latest state
+                protected = {str(ckpt_dir)} if epoch < args.epochs else set()
+                if args.eval_val_each_epoch:
+                    ckpt_records = prune_checkpoints(
+                        ckpt_records,
+                        args.keep_top_k,
+                        sort_key="val_all_slot_micro_f1",
+                        higher_is_better=True,
+                        protected_paths=protected,
+                    )
+                else:
+                    ckpt_records = prune_checkpoints(
+                        ckpt_records,
+                        args.keep_top_k,
+                        sort_key="epoch_mean_loss",
+                        higher_is_better=False,
+                        protected_paths=protected,
+                    )
+
+                # Refresh trainer_state.json with final post-eval/post-prune ckpt_records
+                if ckpt_dir.exists():
+                    ep_state["ckpt_records"] = ckpt_records
+                    (ckpt_dir / TRAINER_STATE_FILENAME).write_text(
+                        json.dumps(ep_state, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+                    # Epoch checkpoint supersedes rolling mid-epoch `latest`; reclaim disk space
+                    latest_dir = ckpt_root / "latest"
+                    if latest_dir.exists() and latest_dir.is_dir():
+                        shutil.rmtree(latest_dir)
+                        print(f"[ckpt] Removed superseded mid-epoch {latest_dir} (replaced by {ckpt_dir.name}).")
+
+            if stop_early:
+                break
+
+    session_sec = time.perf_counter() - t0
+    total_sec = prior_runtime_sec + session_sec
+    peak_bytes = max(max_train_peak_bytes, mx.get_peak_memory())
     peak_mb = peak_bytes / (1024**2)
     peak_gb = peak_bytes / (1024**3)
 
@@ -1169,6 +1756,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": get_git_commit(),
         "model_id": args.model,
+        "resumed_from": resumed_from_str,
         "train_type": train_type_label,
         "train_type_cli": args.train_type,
         "training_mode": "DIRECT" if args.mode == "direct" else "DIRECT+GROUNDED",
@@ -1181,7 +1769,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "enable_thinking": False,
         "loss_masking": "answer_json_plus_eos_only_exclude_prompt_image_and_think_prefix",
         "train_split": str(args.train_split),
-        "train_split_sha256": file_sha256(args.train_split),
+        "train_split_sha256": train_split_sha,
         "n_train_docs": len(train_records),
         "prompt_direct_sha256": prompt_sha256(PROMPT_DIRECT),
         "prompt_grounded_sha256": prompt_sha256(PROMPT_GROUNDED) if args.mode == "grounded" else None,
@@ -1190,6 +1778,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "micro_batch_size": 1,
             "grad_accum": args.grad_accum,
             "effective_batch_size": args.grad_accum,
+            "schedule_total_steps": schedule_total_steps,
             "total_steps": global_step,
             "warmup_steps": warmup_steps,
             "warmup_ratio": args.warmup_ratio,
@@ -1197,6 +1786,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "weight_decay": args.weight_decay,
             "grad_clip": args.grad_clip,
             "grad_checkpoint": bool(args.grad_checkpoint),
+            "save_every_steps": int(args.save_every_steps),
+            "save_optimizer_state": bool(args.save_optimizer_state),
             "optimizer": opt_info,
             "lora_rank": args.lora_rank if args.train_type == "lora" else None,
             "lora_alpha": args.lora_alpha if args.train_type == "lora" else None,
@@ -1205,6 +1796,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         },
         "parameters": param_info,
         "summary": {
+            "completed_full_schedule": bool(global_step >= schedule_total_steps),
             "initial_step_loss": step_history[0]["loss"] if step_history else None,
             "final_step_loss": step_history[-1]["loss"] if step_history else None,
             "mean_step_sec": round(
@@ -1216,6 +1808,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "peak_metal_memory_gb": round(peak_gb, 3),
             "within_28gb_budget": bool(peak_gb <= 28.0),
             "runtime_sec": round(total_sec, 2),
+            "session_runtime_sec": round(session_sec, 2),
         },
         "checkpoints_retained": ckpt_records,
     }
@@ -1224,7 +1817,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(
         f"[train] Done! Peak Metal RAM = {peak_gb:.3f} GB ({peak_mb:.1f} MB) | "
-        f"Runtime = {total_sec:.1f}s | Manifest -> {manifest_path}"
+        f"Runtime = {total_sec:.1f}s (this session {session_sec:.1f}s) | Manifest -> {manifest_path}"
     )
 
     if args.log_decision:
@@ -1233,7 +1826,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             default=None,
         )
         outcome_str = (
-            f"steps={global_step}, loss {manifest['summary']['initial_step_loss']} -> "
+            f"steps={global_step}/{schedule_total_steps}, loss {manifest['summary']['initial_step_loss']} -> "
             f"{manifest['summary']['final_step_loss']}, peak_ram={peak_gb:.2f} GB, "
             f"runtime={total_sec:.1f}s"
             + (f", best_val_all_slot_f1={best_val * 100:.2f}%" if best_val is not None else "")
@@ -1248,7 +1841,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"grad_accum={args.grad_accum}, opt={opt_info}, cap={MAX_LONG_EDGE}x{MAX_SHORT_EDGE}"
             ),
             outcome_summary=outcome_str,
-            status="completed",
+            status="completed" if global_step >= schedule_total_steps else "stopped_early",
         )
 
     return manifest
@@ -1311,6 +1904,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--save-checkpoints",
         action=argparse.BooleanOptionalAction,
         default=True,
+    )
+    p.add_argument(
+        "--save-every-steps",
+        type=int,
+        default=100,
+        help="Save crash-safe rolling mid-epoch checkpoint (`checkpoints/latest`) every N optimizer steps (0 disables).",
+    )
+    p.add_argument(
+        "--save-optimizer-state",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Persist optimizer state & trainer_state.json in checkpoints for exact crash-safe resume (default: True).",
+    )
+    p.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Resume training from `auto` (latest valid checkpoint under output_dir/checkpoints), a run dir, or a checkpoint dir.",
     )
     p.add_argument(
         "--eval-val-each-epoch",

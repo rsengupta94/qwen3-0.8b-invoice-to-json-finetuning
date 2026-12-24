@@ -49,6 +49,7 @@ Spec: `Implementation_plan.md` (v2.2)
   - Logged all Stage 4 runs in `docs/decision_outcome_log.md`; tagged `stage-4-baselines`.
 
 ## Stage 5: Controlled `val` SFT Ablation Ladder (`scripts/03_train_mlx.py` + `scripts/04_eval_local.py`)
+- [x] **Pre-Flight Safety:** Added crash-safe `--resume` (weights + isolated `trainer_state/optimizer_state*.safetensors` + `trainer_state.json` + RNG & `train_log.jsonl` continuity) and atomic rolling mid-epoch checkpoints (`--save-every-steps 100`) to `scripts/03_train_mlx.py`; verified exact LR (`0.0` diff), token (`2,250`), and loss continuity on 2-step save + 2-step resume vs. 4-step baseline (`1.1s` save, `4.46 GiB`/ckpt, `9.82–10.00 GB` peak RAM, `111/111` `pytest` passed)
 - [ ] **Step A:** Frozen-ViT Full SFT (`[MODE: DIRECT]` vs. `[MODE: DIRECT + GROUNDED]`, matched optimizer steps) — lock winning supervision mode on `val`
 - [ ] **Step B:** Differential-LR Unfrozen-ViT Full SFT ($\eta_{\text{ViT}}=2\times 10^{-6}, \eta_{\text{dec}}=2\times 10^{-5}, \eta_{\text{proj}}=5\times 10^{-5}$) — compare on `val` All-Slot Micro F1 & degraded slice to lock winning Full-SFT checkpoint
 - [ ] **Step C:** Matched LoRA (`r=32, alpha=64`, `lr=1e-4`) SFT baseline on `val` + `8-bit` and `4-bit` MLX exports of winning checkpoint verified on `val`
