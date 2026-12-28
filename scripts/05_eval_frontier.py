@@ -1125,7 +1125,7 @@ def evaluate_frontier_split(
             ordered_rows.append(completed_map[did])
             continue
 
-        img_rel = rec["degraded_image_path"] if use_degraded else rec["image_path"]
+        img_rel = rec.get("degraded_image_path") if use_degraded else rec.get("image_path")
         if not img_rel:
             raise ValueError(f"Record {did} missing image path (use_degraded={use_degraded}).")
         img_path = pathlib.Path(img_rel)
@@ -1339,7 +1339,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--split", type=pathlib.Path, default=REPO_ROOT / "data/splits/val.json")
     p.add_argument("--train-split", type=pathlib.Path, default=REPO_ROOT / "data/splits/train.json")
-    p.add_argument("--use-degraded", action="store_true", help="Evaluate degraded PNGs (test_degraded).")
+    p.add_argument(
+        "--use-degraded",
+        "--use-degraded-images",
+        dest="use_degraded",
+        action="store_true",
+        help="Evaluate degraded PNGs via `degraded_image_path` (data/images_degraded/).",
+    )
     p.add_argument(
         "--few-shot-text",
         type=int,

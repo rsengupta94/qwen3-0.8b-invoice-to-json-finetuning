@@ -400,6 +400,7 @@ def evaluate_loaded_model(
     benchmark_mtp: bool = False,
     mtp_samples: int = 2,
     mtp_draft_dir: pathlib.Path | None = None,
+    mtp_source_model: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a loaded MLX VLM on a split, score via 06_scorecard.py, and persist artifacts."""
     if decoding_mode not in ("raw", "llguidance"):
@@ -451,7 +452,7 @@ def evaluate_loaded_model(
     pred_map: dict[str, str] = {}
 
     for idx, rec in enumerate(gt_records, start=1):
-        img_rel = rec["degraded_image_path"] if use_degraded else rec["image_path"]
+        img_rel = rec.get("degraded_image_path") if use_degraded else rec.get("image_path")
         if not img_rel:
             raise ValueError(f"Record {rec['doc_id']} missing image path (use_degraded={use_degraded}).")
         img_path = pathlib.Path(img_rel)
@@ -516,6 +517,7 @@ def evaluate_loaded_model(
             use_degraded=use_degraded,
             schema_factory=schema_factory,
             mtp_draft_dir=mtp_draft_dir or (output_dir / "mtp_drafter"),
+            mtp_source_model=mtp_source_model,
         )
 
     # Score automatically via Stage 2 deterministic scorecard
@@ -615,6 +617,7 @@ def run_mtp_parity_benchmark(
     use_degraded: bool,
     schema_factory: CompactSchemaProcessorFactory | None,
     mtp_draft_dir: pathlib.Path,
+    mtp_source_model: str | None = None,
 ) -> dict[str, Any]:
     """Extract (if needed) and benchmark native MTP drafter against standard greedy."""
     from mlx_vlm.speculative.drafters import load_drafter, validate_drafter_compatibility
@@ -622,16 +625,30 @@ def run_mtp_parity_benchmark(
     from mlx_vlm.split_mtp import split_mtp
     from mlx_vlm.utils import get_model_path
 
+    drafter_source = str(model_id)
     source_path = pathlib.Path(get_model_path(model_id))
     if not mtp_draft_dir.exists() or not (mtp_draft_dir / "config.json").is_file():
         splitter = detect_mtp_splitter(source_path)
+        if splitter is None:
+            fallback_source = mtp_source_model or DEFAULT_MODEL_ID
+            if fallback_source and fallback_source != model_id:
+                fallback_path = pathlib.Path(get_model_path(fallback_source))
+                splitter = detect_mtp_splitter(fallback_path)
+                if splitter is not None:
+                    drafter_source = str(fallback_source)
+                    print(
+                        f"[mtp] Checkpoint {model_id} does not bundle mtp.* tensors; "
+                        f"falling back to base model MTP head from {drafter_source}."
+                    )
         if splitter is None:
             return {
                 "supported": False,
                 "reason": f"No native MTP tensors detected in {source_path}",
             }
-        print(f"[mtp] Extracting native MTP drafter from {model_id} -> {mtp_draft_dir} ...")
-        split_mtp(str(model_id), str(mtp_draft_dir))
+        print(f"[mtp] Extracting native MTP drafter from {drafter_source} -> {mtp_draft_dir} ...")
+        split_mtp(drafter_source, str(mtp_draft_dir))
+    elif mtp_source_model:
+        drafter_source = str(mtp_source_model)
 
     try:
         draft_model, resolved_kind = load_drafter(str(mtp_draft_dir), kind="mtp")
@@ -640,18 +657,21 @@ def run_mtp_parity_benchmark(
         return {
             "supported": False,
             "draft_dir": str(mtp_draft_dir),
+            "drafter_source_model": drafter_source,
             "reason": f"Drafter load/validation failed: {type(exc).__name__}: {exc}",
         }
 
     print(
-        f"[mtp] Running MTP speculative benchmark (draft_kind={resolved_kind!r}) "
-        f"on {len(gt_records)} sample(s) ..."
+        f"[mtp] Running MTP speculative benchmark (draft_kind={resolved_kind!r}, "
+        f"drafter_source={drafter_source!r}) on {len(gt_records)} sample(s) ..."
     )
     comparisons: list[dict[str, Any]] = []
     exact_matches = 0
 
     for rec, base in zip(gt_records, baseline_rows):
-        img_rel = rec["degraded_image_path"] if use_degraded else rec["image_path"]
+        img_rel = rec.get("degraded_image_path") if use_degraded else rec.get("image_path")
+        if not img_rel:
+            raise ValueError(f"Record {rec['doc_id']} missing image path (use_degraded={use_degraded}).")
         img_path = pathlib.Path(img_rel)
         if not img_path.is_absolute():
             img_path = REPO_ROOT / img_path
@@ -724,25 +744,65 @@ def run_mtp_parity_benchmark(
         )
 
     valid_comps = [c for c in comparisons if "error" not in c]
-    return {
-        "supported": True,
-        "draft_kind": resolved_kind,
-        "draft_dir": str(mtp_draft_dir),
-        "n_samples": len(gt_records),
-        "byte_exact_matches": exact_matches,
-        "all_byte_exact": exact_matches == len(gt_records),
-        "mean_decode_tps_speedup_x": round(
+    mean_base_tps = (
+        round(float(np.mean([c["baseline_decode_tps"] for c in valid_comps])), 2)
+        if valid_comps
+        else None
+    )
+    mean_mtp_tps = (
+        round(float(np.mean([c["mtp_decode_tps"] for c in valid_comps])), 2)
+        if valid_comps
+        else None
+    )
+    mean_base_wall = (
+        round(float(np.mean([c["baseline_wall_ms"] for c in valid_comps])), 2)
+        if valid_comps
+        else None
+    )
+    mean_mtp_wall = (
+        round(float(np.mean([c["mtp_wall_ms"] for c in valid_comps])), 2)
+        if valid_comps
+        else None
+    )
+    mean_decode_speedup = (
+        round(
             float(np.mean([c["decode_tps_speedup_x"] for c in valid_comps if c["decode_tps_speedup_x"]])),
             3,
         )
         if valid_comps
-        else None,
-        "mean_wall_speedup_x": round(
+        else None
+    )
+    mean_wall_speedup = (
+        round(
             float(np.mean([c["wall_speedup_x"] for c in valid_comps if c["wall_speedup_x"]])),
             3,
         )
         if valid_comps
-        else None,
+        else None
+    )
+    byte_exact_rate = round(exact_matches / len(gt_records), 4) if gt_records else None
+    print(
+        f"[mtp] Summary: byte_exact={exact_matches}/{len(gt_records)} "
+        f"({(byte_exact_rate or 0.0) * 100.0:.1f}%) | "
+        f"decode {mean_base_tps} -> {mean_mtp_tps} tok/s ({mean_decode_speedup}x) | "
+        f"wall {mean_base_wall} -> {mean_mtp_wall} ms ({mean_wall_speedup}x)"
+    )
+    return {
+        "supported": True,
+        "draft_kind": resolved_kind,
+        "drafter_source_model": drafter_source,
+        "drafter_from_base_model": drafter_source != str(model_id),
+        "draft_dir": str(mtp_draft_dir),
+        "n_samples": len(gt_records),
+        "byte_exact_matches": exact_matches,
+        "byte_exact_rate": byte_exact_rate,
+        "all_byte_exact": exact_matches == len(gt_records),
+        "mean_baseline_decode_tps": mean_base_tps,
+        "mean_mtp_decode_tps": mean_mtp_tps,
+        "mean_decode_tps_speedup_x": mean_decode_speedup,
+        "mean_baseline_wall_ms": mean_base_wall,
+        "mean_mtp_wall_ms": mean_mtp_wall,
+        "mean_wall_speedup_x": mean_wall_speedup,
         "comparisons": comparisons,
     }
 
@@ -758,7 +818,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--adapter-path", type=str, default=None, help="Optional LoRA adapter directory.")
     p.add_argument("--split", type=pathlib.Path, default=REPO_ROOT / "data/splits/val.json")
     p.add_argument("--train-split", type=pathlib.Path, default=REPO_ROOT / "data/splits/train.json")
-    p.add_argument("--use-degraded", action="store_true", help="Evaluate degraded PNGs (test_degraded).")
+    p.add_argument(
+        "--use-degraded",
+        "--use-degraded-images",
+        dest="use_degraded",
+        action="store_true",
+        help="Evaluate degraded PNGs via `degraded_image_path` (data/images_degraded/).",
+    )
     p.add_argument("--few-shot", type=int, default=0, choices=(0, 2))
     p.add_argument(
         "--decoding-mode",
@@ -786,6 +852,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--benchmark-mtp", action="store_true")
     p.add_argument("--mtp-samples", type=int, default=2)
     p.add_argument("--mtp-draft-dir", type=pathlib.Path, default=None)
+    p.add_argument(
+        "--mtp-source-model",
+        type=str,
+        default=None,
+        help=(
+            "Optional HF/local source model for extracting native mtp.* tensors when --model "
+            f"is a fine-tuned checkpoint without bundled MTP weights (defaults to {DEFAULT_MODEL_ID})."
+        ),
+    )
     return p.parse_args(argv)
 
 
@@ -837,6 +912,7 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_mtp=(args.benchmark_mtp and mode == "raw"),
             mtp_samples=args.mtp_samples,
             mtp_draft_dir=args.mtp_draft_dir,
+            mtp_source_model=args.mtp_source_model,
         )
 
     return 0
