@@ -129,4 +129,60 @@ Append-only experimental ledger tracking every design decision, hypothesis, `val
   - **4-bit (`outputs/exports/qwen3.5-0.8b-invoice-4bit`, `5.863` bpw):** `615.00 MiB` (`644.87 MB` total; `596.27 MiB` weights); 2-doc `val` sanity check `100.00%` JSON/Schema/ExactKeyOrder, `91.43%` F1, `198.5 tok/s` decode (`2.65x` bf16), `3,291.7 ms/page`, `1,957.0 MB` peak Metal RAM.
 - **Status:** **LOCKED** (`stage-5-sft` ready for Stage 6 one-time held-out `test`, `test_dense_ood`, and `test_degraded` evaluation).
 
+---
+
+## 2026-12-29 — Stage 6: Locked One-Time Final Held-Out Evaluation (`test`, `test_dense_ood`, `test_degraded`, MTP & Paired Cluster Bootstrap)
+
+- **Zero Post-Hoc Tuning Policy:** All models, prompts, decoding settings (`enable_thinking=False`, `temperature=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`), and quantized exports (`epoch_03` `bf16`, `8-bit`, `4-bit`) were strictly locked on `val` in Stage 5 (`stage-5-sft`). Executed `scripts/run_stage6_test.sh` once across all 14 benchmark runs (`outputs/test_final/`).
+- **Frontier Transport-Error Fairness Audit (Transparent Record):**
+  - Initial Stage 6 frontier runs recorded genuine 120s CLI timeout transport errors (`output_status="transport_error"`, `retries=4`, `wall_ms=0.0`, `pred_len=0`, `tool_audit={"transport_failed": true}`; **zero** malformed JSON, schema failures, or refusals):
+    - `test_frontier_claude_text2`: `5/396` consecutive docs timed out (`idx=6..10`: `04338f6b61084dd2ab88f65a`, `04d531ca811f448a91c6ff4e`, `05ebd9e7cf16493bbb4edec5`, `06bcdb2b22e94c839c822849`, `08857b6d49ba4f919e968112`); pre-retry score was `98.74%` validity / `74.80%` All-Slot Micro F1 (`total_transport_retries=24`).
+    - `test_dense_ood_frontier_claude_text2`: `7/29` docs timed out (`idx=5..9, 11..12`: `389ab94281c14caeaa732b7d`, `3b7064bc278c45a6b275adee`, `4e3b0aebb69245eb8452cf0e`, `5066b564e44848839691f510`, `53d4021b440f42e2b3b26e8e`, `6150aaea41214c28a64d1ed0`, `74b9ff3db68f4f7e9a80219f`); pre-retry score was `75.86%` validity / `62.83%` All-Slot Micro F1 (`total_transport_retries=29`).
+  - Per `Implementation_plan.md` (retry transient transport errors ONLY, never broken JSON/refusals), dropped only those `5` + `7` timed-out `doc_id`s from `predictions.jsonl` (retaining all `391` + `22` completed rows verbatim) and re-ran `scripts/05_eval_frontier.py --resume --timeout-sec 240`. All `5/5` (`test`) and `7/7` (`test_dense_ood`) completed cleanly: `100.00%` valid compact JSON + exact key order, `transport_errors=0`, `tools_used=0`, `strict_zero_tools_verified=True`, `resolved_models=["claude-sonnet-5-5"]`. Re-scored `metrics.json` and re-ran all 6 Paired Cluster Bootstraps.
+- **Final Locked Stage 6 Benchmark Table (All 14 Runs, `outputs/test_final/`):**
+
+| # | Run ID | Split (`n` / comps) | Schema Valid | All-Slot Micro F1 | Bal. Macro F1 | Header F1 | Line-Item F1 (Gated) | Kendall's $\tau$ | Null Halluc. | Empty-Tbl Acc | Doc EM | ANLS (4) | Mean ms/pg | Decode tok/s | Peak RAM | Cost/pg |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `test_untrained_0shot_raw` | `test` (`396`/`145`) | `0.00%` | `0.00%` | `0.00%` | `0.00%` | `0.00%` | N/A | `0.00%` | `0.00%` (`0/44`) | `0.00%` | `0.00%` | `6,809.1` | `75.8` | `2,972.3 MB` (`2.90 GB`) | `$0.00` |
+| 2 | `test_untrained_0shot_llg` | `test` (`396`/`145`) | `94.19%` | `40.02%` | `39.85%` | `44.41%` | `35.29%` | `0.9946` | `57.99%` | `6.82%` (`3/44`) | `0.00%` | `43.90%` | `6,110.6` | `73.4` | `2,972.3 MB` (`2.90 GB`) | `$0.00` |
+| 3 | `test_untrained_2shot_raw` | `test` (`396`/`145`) | `4.55%` | `7.31%` | `7.30%` | `6.99%` | `7.60%` | `1.0000` | `2.02%` | `0.00%` (`0/44`) | `0.00%` | `3.86%` | `9,632.4` | `73.6` | `3,255.7 MB` (`3.18 GB`) | `$0.00` |
+| 4 | `test_frontier_claude_text2` | `test` (`396`/`145`) | **`100.00%`** | `75.27%` | `75.37%` | `77.57%` | **`73.18%`** | `1.0000` | `15.54%` | `61.36%` (`27/44`) | `3.79%` | `65.30%` | `4,384.9` (`2,650.3` API) | Cloud | Hosted | `$0.0214` (`$8.47` total) |
+| 5 | `test_sft_bf16_raw` | `test` (`396`/`145`) | `99.75%` | `76.01%` | `76.09%` | **`79.92%`** | `72.26%` | `1.0000` | **`10.88%`** | **`77.27%`** (`34/44`) | **`7.32%`** | `68.82%` | `4,201.3` | `76.6` | `2,972.3 MB` (`2.90 GB`) | `$0.00` |
+| 6 | `test_sft_bf16_llg` | `test` (`396`/`145`) | `99.75%` | `75.99%` | `76.07%` | **`79.92%`** | `72.23%` | `1.0000` | **`10.88%`** | **`77.27%`** (`34/44`) | **`7.32%`** | `68.82%` | `4,303.4` | `73.7` | `2,972.3 MB` (`2.90 GB`) | `$0.00` |
+| 7 | `test_sft_8bit_raw` | `test` (`396`/`145`) | `99.75%` | **`76.18%`** | **`76.27%`** | `79.91%` | `72.63%` | `1.0000` | `10.92%` | **`77.27%`** (`34/44`) | `7.07%` | **`69.87%`** | `3,144.7` | `130.9` | `2,309.3 MB` (`2.26 GB`) | `$0.00` |
+| 8 | `test_sft_4bit_raw` | `test` (`396`/`145`) | `99.24%` | `74.38%` | `74.48%` | `78.89%` | `70.07%` | `1.0000` | `11.65%` | **`77.27%`** (`34/44`) | `7.07%` | `67.42%` | **`2,630.7`** | **`203.8`** | **`1,958.7 MB`** (`1.91 GB`) | `$0.00` |
+| 9 | `test_dense_ood_sft_bf16_raw` | `dense_ood` (`29`/`14`) | **`100.00%`** | **`76.30%`** | **`75.76%`** | **`75.00%`** | **`76.52%`** | `0.9976` | **`10.30%`** | N/A (`0/0`) | `0.00%` | **`79.41%`** | **`7,707.0`** | `76.2` | `2,972.3 MB` (`2.90 GB`) | `$0.00` |
+| 10 | `test_dense_ood_sft_bf16_llg` | `dense_ood` (`29`/`14`) | **`100.00%`** | **`76.30%`** | **`75.76%`** | **`75.00%`** | **`76.52%`** | `0.9976` | **`10.30%`** | N/A (`0/0`) | `0.00%` | **`79.41%`** | `7,951.1` | `73.3` | `2,972.3 MB` (`2.90 GB`) | `$0.00` |
+| 11 | `test_dense_ood_frontier_claude_text2` | `dense_ood` (`29`/`14`) | **`100.00%`** | `75.16%` | `71.46%` | `66.49%` | `76.44%` | `0.9977` | `15.15%` | N/A (`0/0`) | `0.00%` | `53.31%` | `11,637.9` (`7,872.5` API) | Cloud | Hosted | `$0.0276` (`$0.80` total) |
+| 12 | `test_degraded_sft_bf16_raw` | `degraded` (`396`/`145`) | `99.49%` | `75.56%` | `75.67%` | `79.82%` | `71.52%` | `1.0000` | `10.30%` | `77.27%` (`34/44`) | `7.83%` | `69.32%` | `4,281.9` | `76.7` | `2,972.3 MB` (`2.90 GB`) | `$0.00` |
+| 13 | `test_degraded_sft_bf16_llg` | `degraded` (`396`/`145`) | `99.49%` | `75.56%` | `75.67%` | `79.82%` | `71.52%` | `1.0000` | `10.30%` | `77.27%` (`34/44`) | `7.83%` | `69.32%` | `4,462.4` | `72.3` | `2,972.3 MB` (`2.90 GB`) | `$0.00` |
+| 14 | `test_sft_bf16_mtp_bench` | `test[0:20]` (`20`/`18`) | `100.00%` | `76.44%` | `76.77%` | `81.65%` | `71.90%` | `1.0000` | `13.39%` | `50.00%` (`1/2`) | `0.00%` | `54.31%` | `4,249.8` (`3,751.1` MTP) | `74.7` (`90.2` MTP) | `2,972.3 MB` (`2.90 GB`) | `$0.00` |
+
+  - *Notes on Validity & Raw vs. `llguidance` Parity:* Every single invalid SFT output (`1/396` in `bf16_raw`/`bf16_llg`/`8bit_raw` on `e765a01bde8b4bc38c0ace79`, `3/396` in `4bit_raw`, and `2/396` in `degraded_bf16_raw`/`llg`) was strictly `finish_reason="length"` truncation at `max_new_tokens=2048` (`100%` of naturally terminated SFT docs had exact schema + exact key order; on `test_dense_ood` with `max_new_tokens=4096`, validity was `29/29 = 100.00%`). Raw unconstrained greedy decoding matched `llguidance` byte-for-byte on `395/396` (`test`), `29/29` (`test_dense_ood`), and `396/396` (`test_degraded`).
+- **Paired Cluster Bootstrap Results (`outputs/test_final/bootstrap/`, `10,000` resamples over `145` `component_id` clusters, `seed=42`; locked win rule = `diff >= +2.0pp` & `CI_low > 0`):**
+  1. **`bf16_raw` vs. `frontier` (`claude-sonnet-5-5`):**
+     - All-Slot Micro F1: **`+0.73pp`** (`76.01%` vs. `75.27%`), 95% CI **`[-1.57pp, +3.00pp]`**, `p=0.5032`, Locked Win = **`False`** (statistically tied on headline Micro F1).
+     - Statistically significant secondary wins: **Header F1 `+2.35pp`** (`[+0.25pp, +4.45pp]`, `p=0.0270`) and **Document EM `+3.54pp`** (`[+0.26pp, +6.80pp]`, `p=0.0364`). Balanced Macro F1 `+0.72pp` (`[-1.50pp, +2.90pp]`), Line-Item F1 `-0.92pp` (`[-5.09pp, +3.18pp]`).
+  2. **`bf16_llg` vs. `frontier`:**
+     - All-Slot Micro F1: **`+0.72pp`** (`75.99%` vs. `75.27%`), 95% CI **`[-1.59pp, +2.98pp]`**, `p=0.5104`, Locked Win = **`False`**. Header F1 **`+2.35pp`** (`[+0.25pp, +4.45pp]`, `p=0.0270`), Doc EM **`+3.54pp`** (`[+0.26pp, +6.80pp]`, `p=0.0364`).
+  3. **`8bit_raw` vs. `frontier`:**
+     - All-Slot Micro F1: **`+0.91pp`** (`76.18%` vs. `75.27%`), 95% CI **`[-1.39pp, +3.13pp]`**, `p=0.4096`, Locked Win = **`False`**. Header F1 **`+2.34pp`** (`[+0.22pp, +4.46pp]`, `p=0.0310`), Doc EM **`+3.28pp`** (`[+0.24pp, +6.45pp]`, `p=0.0480`).
+  4. **`4bit_raw` vs. `frontier`:**
+     - All-Slot Micro F1: **`-0.90pp`** (`74.38%` vs. `75.27%`), 95% CI **`[-3.44pp, +1.66pp]`**, `p=0.5078`, Locked Win = **`False`**. Header F1 `+1.32pp` (`[-0.88pp, +3.55pp]`), Doc EM **`+3.28pp`** (`[+0.25pp, +6.51pp]`, `p=0.0410`).
+  5. **`bf16_raw` vs. `8bit_raw`:**
+     - All-Slot Micro F1: **`-0.18pp`** (`76.01%` vs. `76.18%`), 95% CI **`[-0.43pp, +0.05pp]`**, `p=0.1354`, Locked Win = **`False`** — **zero quantization loss** at `8-bit` (`9.389` bpw, `973.53 MiB` on disk, `2.26 GB` peak RAM, `3,145 ms/page`, `130.9 tok/s` decode).
+  6. **`bf16_raw` vs. `4bit_raw`:**
+     - All-Slot Micro F1: **`+1.63pp`** (`76.01%` vs. `74.38%`), 95% CI **`[+0.05pp, +3.09pp]`**, `p=0.0444`, Locked Win = **`False`** (modest but statistically nonzero `-1.63pp` degradation at `4-bit` in exchange for `615.00 MiB` disk, `1.91 GB` peak RAM, `2,631 ms/page`, `203.8 tok/s` decode).
+- **MTP Speculative Decoding Benchmark (`test_sft_bf16_mtp_bench`, `20` `test` docs, `Qwen/Qwen3.5-0.8B` base `mtp.*` drafter):**
+  - `supported=True`, `draft_kind="mtp"`, `drafter_from_base_model=True`, `19/20` (`95.0%`) byte-for-byte identical to standard greedy decoding (`1` `bf16` tie-break diff on `009bdcdec5c04cd3b2e31555` at char `959`, where MTP closed the JSON array 1 trailing all-null row earlier).
+  - Decode speed: `74.66 -> 90.20 tok/s` (**`1.209x`** speedup); End-to-end wall latency: `4,249.83 -> 3,751.14 ms/page` (**`1.127x`** speedup); Peak Metal RAM: `2,972.3 MB` (`2.90 GB`).
+- **4-Axis Key Takeaways:**
+  1. **Accuracy & OOD/Scan Robustness:** Fine-tuned `Qwen3.5-0.8B` (`8-bit` `76.18%`, `bf16` `76.01%`) matches/edges `claude-sonnet-5-5` (`75.27%`) on held-out `test` (`+0.73pp` to `+0.91pp`, statistically tied on All-Slot Micro F1; statistically significant wins on Header F1 `+2.35pp` and Doc EM `+3.54pp`), leads on `test_dense_ood` (`76.30%` vs. `75.16%`, `+8.51pp` Header F1, `+26.10pp` Restricted ANLS), and loses only `-0.45pp` under severe synthetic scan degradation (`75.56%` on `test_degraded` vs. `76.01%` clean). Compared to untrained `0.8B` (`0.00%` raw, `40.02%` `llguidance`), SFT delivers `+76.01pp` raw / `+35.99pp` constrained Micro F1.
+  2. **Reliability & Null Safety:** Cuts Combined Null Hallucination by `-4.66pp` vs. frontier (`10.88%` vs. `15.54%`) and `-47.11pp` vs. untrained `llg` (`57.99%`), raises Empty-Table Accuracy by `+15.91pp` vs. frontier (`77.27%` `34/44` vs. `61.36%` `27/44`), and nearly doubles Document Exact Match (`7.32%` vs. `3.79%`).
+  3. **Speed, RAM & Cost:** `8-bit` SFT runs at `3,145 ms/page` (`130.9 tok/s`, `2.26 GB` peak RAM, `974 MiB` disk, `$0.00/page`) — `1.39x` faster end-to-end than `claude-sonnet-5-5` (`4,385 ms/page`, `$0.0214/page` list-basis, `$8.47` for 396 docs) with zero accuracy drop vs. `bf16`; `4-bit` reaches `2,631 ms/page` (`203.8 tok/s`, `1.91 GB` peak RAM, `615 MiB` disk).
+  4. **Privacy:** 100% offline on-device Apple Silicon execution; zero PII/invoice data leaves the machine.
+- **Phase-2 Direct REST API Verification Note:** Phase-1 frontier evaluation used the locked single-pass tool-disabled Enterprise Claude Code CLI (`claude-sonnet-5-5`, `tools=0`, `num_turns=1`). **Phase-2 camera-ready verification** via direct, pinned Anthropic (`anthropic`) and Google GenAI (`google-genai`) multimodal REST APIs (`temperature=0.0`, unconstrained + native `json_schema` structured outputs via `DirectAPIBackend` in `scripts/05_eval_frontier.py`) remains documented for future replication once direct API keys are provisioned.
+- **Status:** **LOCKED** (`stage-6-final-eval`; ready for Stage 7 packaging & HF model card).
+
+
 
