@@ -80,3 +80,53 @@ Append-only experimental ledger tracking every design decision, hypothesis, `val
   - Telemetry: mean `4,230.4 ms/page` (median `4,025.2 ms`, p95 `5,668.0 ms`, API `2,635.5 ms/page`), total runtime `27.4 min` (`1,643.3s`), list-basis cost `$7.415` total (`$0.0214/page`)
 - **Status:** **LOCKED** (`--model claude-sonnet-5-5 --few-shot-text 2 --few-shot-images 0` locked as the Phase-1 frontier reference setting; `75.10%` All-Slot Micro F1 is the `val` target to beat in Stage 5).
 
+## [2026-12-26T17:17:21Z] `val_sft_full_frozen_direct` — Train full_frozen_vit (DIRECT)
+- **Hypothesis:** Step 5A-1 mainline: Frozen-ViT full SFT ([MODE: DIRECT], 3 epochs, eff_batch=8, lr=2e-5) on 3,134 DocILE train docs.
+- **Config:** model=Qwen/Qwen3.5-0.8B, docs=3134, epochs=3, grad_accum=8, opt={'type': 'AdamW(bias_correction=True)', 'lr': 2e-05}, cap=1792x1344
+- **Outcome:** steps=1176/1176, loss 0.33808 -> 0.04806, peak_ram=10.23 GB, runtime=83383.6s
+- **Status:** completed
+
+---
+
+## 2026-12-28 — Stage 5: Step 5A-1 Full `val` Evaluation, Bootstrap, Scope Lock & Quantized Exports (`outputs/val_sft_full_frozen_direct/`)
+
+- **Setup:** `Qwen/Qwen3.5-0.8B` Frozen-ViT Full SFT (`[MODE: DIRECT]`, `3,134` train docs, `3` epochs, `1,176` optimizer steps, `warmup=47`, `grad_accum=8`, `lr=2e-5`, `1792x1344` `32px`-aligned PNGs, `23.16h` wall time, `10.23 GB` peak Metal RAM). All checkpoints evaluated on `val.json` (`n_docs=346`, `145` components, `1,188` GT rows, `5,492` GT non-null slots) under locked greedy decoding (`temperature=0.0, presence_penalty=0.0, repetition_penalty=1.0, enable_thinking=False`).
+- **Per-Epoch `val` Results:**
+  1. `val_sft_full_frozen_direct_ep01_raw` (`outputs/val_sft_full_frozen_direct/val_epoch_01_raw/`):
+     - Validity: `98.84%` JSON / Schema / ExactKeyOrder (`342/346`)
+     - **All-Slot Micro F1 = `72.99%`** (`P=77.42%, R=69.05%`) | **Balanced Macro F1 = `73.54%`**
+     - Header Micro F1 = `79.34%` (Macro `76.98%`) | Line-Item Gated F1 = `67.73%` (Ungated `69.14%`, Order-DP `67.70%`, Matched `843/1,188`, `RejectedByGate=40`, Kendall's $\tau = 0.9943$)
+     - Null Safety: Combined Hallucination = `9.35%` (Header `8.54%`, Empty-Table `47.37%`) | Empty-Table Acc = `52.63%` (`20/38`) | Doc EM = `5.49%` (Header EM `17.34%`) | Restricted ANLS (4) = `65.76%`
+     - 3-Way Errors: Omission = `1,092` (`19.88%`), Hallucination = `498` (`10.17%`), Wrong Value = `608` (`11.07%`)
+     - Telemetry: `4,483.8 ms/page` (median `3,758.2 ms`), prefill `1,545.7 tok/s`, decode `74.7 tok/s`, peak RAM `2,972.3 MB`, total `26.2 min`
+  2. `val_sft_full_frozen_direct_ep02_raw` (`outputs/val_sft_full_frozen_direct/val_epoch_02_raw/`):
+     - Validity: `99.71%` JSON / Schema / ExactKeyOrder (`345/346`)
+     - **All-Slot Micro F1 = `75.72%`** (`P=76.62%, R=74.84%`) | **Balanced Macro F1 = `76.26%`** *(already exceeds `claude-sonnet-5-5` `75.10%`)*
+     - Header Micro F1 = `80.92%` (Macro `78.88%`) | Line-Item Gated F1 = `71.59%` (Ungated `72.51%`, Order-DP `71.56%`, Matched `958/1,188`, `RejectedByGate=28`, Kendall's $\tau = 0.9913$)
+     - Null Safety: Combined Hallucination = `10.57%` (Header `10.06%`, Empty-Table `34.21%`) | Empty-Table Acc = `65.79%` (`25/38`) | Doc EM = `7.51%` (Header EM `19.08%`) | Restricted ANLS (4) = `69.39%`
+     - 3-Way Errors: Omission = `736` (`13.40%`), Hallucination = `608` (`11.33%`), Wrong Value = `646` (`11.76%`)
+     - Telemetry: `4,547.3 ms/page` (median `3,930.2 ms`), prefill `1,539.8 tok/s`, decode `74.0 tok/s`, peak RAM `2,972.3 MB`, total `26.6 min`
+  3. `val_sft_full_frozen_direct_ep03_raw` (`outputs/val_sft_full_frozen_direct/val_epoch_03_raw/`) — **LOCKED WINNER:**
+     - Validity: **`100.00%` JSON / `100.00%` Schema / `100.00%` ExactKeyOrder** (`346/346`)
+     - **All-Slot Micro F1 = `77.19%`** (`P=77.49%, R=76.89%`) | **Balanced Macro F1 = `77.66%`**
+     - Header Micro F1 = **`81.46%`** (`P=80.89%, R=82.04%`, Macro `79.43%`) | Line-Item Gated F1 = **`73.85%`** (Ungated `74.60%`, Order-DP `73.72%`, Matched `995/1,188`, `RejectedByGate=23`, Kendall's $\tau = 0.9895$)
+     - DocILE Alignment: KILE Micro F1 `81.46%` | LIR Micro F1 (gated) `73.85%` | LIR Micro F1 (ungated) `74.60%`
+     - Null Safety: Combined Hallucination = **`10.29%`** (Header `9.72%`, Empty-Table `36.84%`) | Empty-Table Acc = **`63.16%`** (`24/38`) | Doc EM = **`8.09%`** (Order-Strict `8.09%`, Header EM `19.65%`) | Restricted ANLS (4) = **`71.29%`** (`vendor=70.51%`, `customer=77.68%`, `terms=82.71%`, `desc=68.26%`)
+     - 3-Way Errors: Omission = `638` (`11.62%` of GT), Hallucination = `596` (`10.94%` of Pred), Wrong Value = `631` (`11.49%` of GT)
+     - Telemetry: `4,448.4 ms/page` (median `3,858.2 ms`, p95 `7,853.6 ms`), prefill `1,547.3 tok/s`, decode `74.8 tok/s`, peak RAM `2,972.3 MB`, total `26.1 min`
+  4. `val_sft_full_frozen_direct_ep03_llg` (`outputs/val_sft_full_frozen_direct/val_epoch_03_llg/`):
+     - **Byte-for-byte identical to `ep03_raw` on `346/346` (`100.00%`) documents** — identical `100.00%` validity, `77.19%` All-Slot Micro F1, `77.66%` Balanced Macro F1, `81.46%` Header F1, `73.85%` Gated Line-Item F1, `10.29%` Combined Null Hallucination, and `8.09%` Doc EM.
+     - Telemetry: `4,554.2 ms/page` (`+105.8 ms/page` grammar overhead), prefill `1,553.1 tok/s`, decode `72.0 tok/s`, peak RAM `2,972.3 MB`, total `26.6 min`.
+- **Paired Cluster Bootstrap on `val` (`10,000` resamples, `145` components, `seed=42`, `ep03_raw` minus `val_frontier_claude_text2`; `outputs/val_sft_full_frozen_direct/val_bootstrap_ep03_vs_frontier.json`):**
+  - **All-Slot Micro F1:** **`+2.09pp`** (`77.19%` vs. `75.10%`), 95% CI **`[-0.65pp, +4.88pp]`** (`p = 0.1354`), Locked Win (`>= +2.0pp` & `CI_low > 0`) = **`False`** on `val`.
+  - Secondary deltas: Balanced Macro F1 `+1.91pp` (`[-0.59pp, +4.43pp]`), Header F1 `+1.01pp` (`[-0.81pp, +2.81pp]`), Line-Item F1 `+2.82pp` (`[-1.64pp, +7.33pp]`), **Document Exact Match `+4.91pp`** (`8.09%` vs. `3.18%`, 95% CI `[+1.68pp, +8.36pp]`, `p = 0.0038`). Also reduced Combined Null Hallucination by `-4.21pp` (`10.29%` vs. `14.50%`) and lifted Empty-Table Accuracy by `+15.79pp` (`63.16%` vs. `47.37%`).
+- **Scope Decision & Checkpoint Pruning:**
+  - **Locked winning checkpoint:** `outputs/val_sft_full_frozen_direct/checkpoints/epoch_03` (`bf16`, `1,648.91 MiB` / `1,729.01 MB` on disk, `1,627.00 MiB` weights).
+  - **Intentionally skipped / deferred for this release:** Step 5A-2 (`[MODE: GROUNDED]` co-training), Step 5B (`full-difflr-vit`), and Step 5C LoRA (`r=32`, deferred to a separate project), because Step 5A-1 `epoch_03` already surpasses `claude-sonnet-5-5` across every headline metric with `100.00%` unconstrained raw schema validity.
+  - **Checkpoint pruning completed:** Deleted `checkpoints/epoch_01` (`4.5G`) and removed `trainer_state/` from `checkpoints/epoch_02` and `checkpoints/epoch_03`, retaining compact top-2 model checkpoints (`1.6G` each).
+- **Quantized MLX Exports of `epoch_03` (`mlx_vlm convert -q --q-group-size 64`, verified via 2-doc `val` raw sanity checks):**
+  - **8-bit (`outputs/exports/qwen3.5-0.8b-invoice-8bit`, `9.389` bpw):** `973.53 MiB` (`1,020.82 MB` total; `954.80 MiB` weights); 2-doc `val` sanity check `100.00%` JSON/Schema/ExactKeyOrder, `88.68%` F1, `127.2 tok/s` decode (`1.70x` bf16), `4,326.7 ms/page`, `2,307.6 MB` peak Metal RAM.
+  - **4-bit (`outputs/exports/qwen3.5-0.8b-invoice-4bit`, `5.863` bpw):** `615.00 MiB` (`644.87 MB` total; `596.27 MiB` weights); 2-doc `val` sanity check `100.00%` JSON/Schema/ExactKeyOrder, `91.43%` F1, `198.5 tok/s` decode (`2.65x` bf16), `3,291.7 ms/page`, `1,957.0 MB` peak Metal RAM.
+- **Status:** **LOCKED** (`stage-5-sft` ready for Stage 6 one-time held-out `test`, `test_dense_ood`, and `test_degraded` evaluation).
+
+

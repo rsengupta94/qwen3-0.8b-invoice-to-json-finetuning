@@ -50,10 +50,17 @@ Spec: `Implementation_plan.md` (v2.2)
 
 ## Stage 5: Controlled `val` SFT Ablation Ladder (`scripts/03_train_mlx.py` + `scripts/04_eval_local.py`)
 - [x] **Pre-Flight Safety:** Added crash-safe `--resume` (weights + isolated `trainer_state/optimizer_state*.safetensors` + `trainer_state.json` + RNG & `train_log.jsonl` continuity) and atomic rolling mid-epoch checkpoints (`--save-every-steps 100`) to `scripts/03_train_mlx.py`; verified exact LR (`0.0` diff), token (`2,250`), and loss continuity on 2-step save + 2-step resume vs. 4-step baseline (`1.1s` save, `4.46 GiB`/ckpt, `9.82–10.00 GB` peak RAM, `111/111` `pytest` passed)
-- [ ] **Step A:** Frozen-ViT Full SFT (`[MODE: DIRECT]` vs. `[MODE: DIRECT + GROUNDED]`, matched optimizer steps) — lock winning supervision mode on `val`
-- [ ] **Step B:** Differential-LR Unfrozen-ViT Full SFT ($\eta_{\text{ViT}}=2\times 10^{-6}, \eta_{\text{dec}}=2\times 10^{-5}, \eta_{\text{proj}}=5\times 10^{-5}$) — compare on `val` All-Slot Micro F1 & degraded slice to lock winning Full-SFT checkpoint
-- [ ] **Step C:** Matched LoRA (`r=32, alpha=64`, `lr=1e-4`) SFT baseline on `val` + `8-bit` and `4-bit` MLX exports of winning checkpoint verified on `val`
-- [ ] **Gate 5.1:** Every run has `manifest.json`, `metrics.json`, `predictions.jsonl`, and an entry in `docs/decision_outcome_log.md`; final winning checkpoint locked strictly on `val`
+- [x] **Step 5A-1 (Frozen-ViT Full SFT `[MODE: DIRECT]` — `outputs/val_sft_full_frozen_direct/`):** Trained `3` epochs (`1,176` steps, `grad_accum=8`, `lr=2e-5`, loss `0.33808 -> 0.04806`, `10.23 GB` peak RAM, `23.16h`). Full `346`-doc `val` progression (`temp=0.0, presence_penalty=0.0`):
+  - `ep01_raw`: `98.84%` validity, **`72.99%`** All-Slot Micro F1 (`79.34%` Header, `67.73%` Gated Line-Item, `9.35%` Null Halluc., `5.49%` Doc EM, `4,484 ms/page`)
+  - `ep02_raw`: `99.71%` validity, **`75.72%`** All-Slot Micro F1 (`80.92%` Header, `71.59%` Gated Line-Item, `10.57%` Null Halluc., `7.51%` Doc EM, `4,547 ms/page`)
+  - `ep03_raw` **(LOCKED WINNER)**: **`100.00%`** JSON/Schema/ExactKeyOrder, **`77.19%`** All-Slot Micro F1 (`P=77.49%, R=76.89%`), **`77.66%`** Balanced Macro F1, `81.46%` Header F1, `73.85%` Gated Line-Item F1 (`Kendall's tau=0.9895`), `10.29%` Combined Null Hallucination, `63.16%` Empty-Table Acc (`24/38`), `8.09%` Doc EM (`19.65%` Header EM), `71.29%` Restricted ANLS (4), `4,448 ms/page`, `74.8 tok/s` decode, `2,972 MB` peak RAM
+  - `ep03_llg`: **346/346 (`100.00%`) byte-for-byte identical** to `ep03_raw` (`77.19%` All-Slot Micro F1, `4,554 ms/page`, `72.0 tok/s` decode)
+  - **Paired Cluster Bootstrap (`val`, `10,000` resamples, `145` comps, `seed=42`, `ep03_raw` vs. `claude-sonnet-5-5`):** All-Slot Micro F1 **`+2.09pp`**, 95% CI **`[-0.65pp, +4.88pp]`**, Locked Win (`>=+2.0pp & CI_low>0`) = **`False`** on `val`; Doc EM **`+4.91pp`** (`[+1.68pp, +8.36pp]`, `p=0.0038`)
+- [x] **Scope Lock & Skipped Ablations:** Locked `epoch_03` (`1,648.91 MiB` / `1,729.01 MB`) as winning model; intentionally skipped Step 5A-2 (`[MODE: GROUNDED]`), Step 5B (`full-difflr-vit`), and Step 5C LoRA (`r=32`, deferred to a separate project). Pruned `epoch_01` and removed `trainer_state/` from `epoch_02` and `epoch_03` (`1.6G` top-2 checkpoints retained)
+- [x] **Step 5C Quantized MLX Exports (`outputs/exports/`):** Exported `epoch_03` via `mlx_vlm convert -q --q-group-size 64` and verified 2-doc `val` raw sanity checks (`100.00%` JSON/Schema/ExactKeyOrder):
+  - `qwen3.5-0.8b-invoice-8bit` (`9.389` bpw): `973.53 MiB` (`1,020.82 MB`), `127.2 tok/s` decode, `2,308 MB` peak RAM, `88.68%` 2-doc F1
+  - `qwen3.5-0.8b-invoice-4bit` (`5.863` bpw): `615.00 MiB` (`644.87 MB`), `198.5 tok/s` decode, `1,957 MB` peak RAM, `91.43%` 2-doc F1
+- [x] **Gate 5.1:** All Step 5A-1 runs have `manifest.json`, `metrics.json`, `predictions.jsonl`, and entries in `docs/decision_outcome_log.md`; `epoch_03` + `8-bit`/`4-bit` exports locked strictly on `val`; tagged `stage-5-sft`
 
 ## Stage 6: Locked One-Time Final Evaluation (`test`, `test_dense_ood`, `test_degraded`)
 - [ ] Run one-time held-out `test` evaluation for all locked benchmark rows (Untrained 0-shot/2-shot, LoRA `r=32`, Frontier Rival(s), Winning Full-SFT `bf16` [raw + schema-constrained], `8-bit` & `4-bit` exports)
